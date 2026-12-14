@@ -9,9 +9,13 @@ venv/
 .ruff_cache/
 build/
 dist/
+*.spec
 *.egg-info/
 .idea/
 .vscode/
 .DS_Store
 Thumbs.db
 *_temiz.jpg
+*_temiz.png
+*_temiz.webp
+*_temiz.avif

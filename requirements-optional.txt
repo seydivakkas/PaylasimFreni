@@ -1,0 +1,2 @@
+# İsteğe bağlı: iPhone / mobil HEIC ve HEIF fotoğraflarını açmak ve temizlemek için
+pillow-heif>=0.16.0

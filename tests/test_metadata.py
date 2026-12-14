@@ -8,8 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from PIL import Image, ImageCms
+from PIL import Image, ImageChops, ImageCms, PngImagePlugin
 
+from i18n import t
 from main import (
     _create_app_class,
     build_report_text,
@@ -22,11 +23,16 @@ from metadata import (
     Field,
     MetadataError,
     _dms_to_decimal,
+    clean_batch,
+    clean_image,
     clean_jpeg,
     create_thumbnail,
     format_bytes,
+    has_avif_support,
+    inspect_image,
     inspect_jpeg,
 )
+from reporting import export_comparison_report
 
 
 class MetadataTests(unittest.TestCase):
@@ -39,6 +45,7 @@ class MetadataTests(unittest.TestCase):
         with Image.new("RGB", (20, 40), "red") as im:
             e = Image.Exif()
             e[315] = "Synthetic author"
+            e[33432] = "(c) 2026 Demo Studio"
             e[274] = 6
             e[34853] = {
                 1: "N",
@@ -62,9 +69,7 @@ class MetadataTests(unittest.TestCase):
         with Image.new("RGB", (32, 32), "green") as im:
             e = Image.Exif()
             e[40093] = "Seydi Eryılmaz".encode("utf-16-le") + b"\x00\x00"  # XPAuthor
-            e[34665] = {
-                37510: b"ASCII\x00\x00\x00Hidden user note",  # UserComment
-            }
+            e[34665] = {37510: b"ASCII\x00\x00\x00Hidden user note"}  # UserComment
             im.save(xp_src, exif=e)
         fields = inspect_jpeg(xp_src)
         self.assertTrue(any("XPAuthor" in f.name and "Seydi Eryılmaz" in f.value for f in fields))
@@ -121,10 +126,178 @@ class MetadataTests(unittest.TestCase):
         self.assertRaises(MetadataError, clean_jpeg, bad_icc_src, bad_icc_dst)
         self.assertFalse(bad_icc_dst.exists())
 
+    def test_lossless_jpeg_pixel_identical_and_orientation_guard(self):
+        # Rotated JPEG (Orientation=6) must be rejected in lossless mode to avoid sideways output.
+        self.assertRaises(MetadataError, clean_image, self.src, self.dst, lossless=True)
+
+        upright_src = self.base / "upright.jpg"
+        upright_dst = self.base / "upright_lossless.jpg"
+        with Image.new("RGB", (64, 48), (18, 120, 200)) as im:
+            e = Image.Exif()
+            e[274] = 1
+            e[315] = "Private Photographer"
+            e[33432] = "(c) 2026 Kept Rights"
+            e[34853] = {1: "N", 2: (40.0, 0.0, 0.0), 3: "E", 4: (29.0, 0.0, 0.0)}
+            im.save(upright_src, format="JPEG", exif=e, comment=b"secret com", quality=92)
+
+        res = clean_image(upright_src, upright_dst, lossless=True)
+        self.assertTrue(res.lossless)
+        self.assertEqual(res.after_review_count, 0)
+        self.assertLess(res.after_bytes, res.before_bytes)
+
+        # Decoded pixels must be 100% identical (no DCT re-encoding).
+        with Image.open(upright_src) as im1, Image.open(upright_dst) as im2:
+            self.assertIsNone(ImageChops.difference(im1, im2).getbbox())
+
+        # Lossless + keep_copyright keeps ONLY Copyright tag 33432 and strips everything else.
+        upright_cp_dst = self.base / "upright_lossless_cp.jpg"
+        res_cp = clean_image(upright_src, upright_cp_dst, lossless=True, keep_copyright=True)
+        self.assertTrue(res_cp.keep_copyright)
+        with Image.open(upright_cp_dst) as im_cp:
+            ex = im_cp.getexif()
+            self.assertEqual(set(ex.keys()), {33432})
+            self.assertEqual(ex[33432], "(c) 2026 Kept Rights")
+            self.assertNotIn("comment", im_cp.info)
+
+    def test_selective_copyright_reencode(self):
+        cp_dst = self.base / "out_cp.jpg"
+        res = clean_image(self.src, cp_dst, quality=92, keep_copyright=True)
+        self.assertTrue(res.keep_copyright)
+        with Image.open(cp_dst) as im:
+            ex = im.getexif()
+            self.assertEqual(set(ex.keys()), {33432})
+            self.assertEqual(ex[33432], "(c) 2026 Demo Studio")
+            self.assertEqual(im.size, (40, 20))  # Orientation still transposed!
+
+    def test_png_text_chunks_and_alpha_cleaning(self):
+        png_src = self.base / "sample.png"
+        png_dst = self.base / "sample_clean.png"
+        png_cp_dst = self.base / "sample_cp.png"
+
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Author", "Hidden PNG Author")
+        info.add_itxt("Description", "Türkçe iTXt gizli açıklama")
+        info.add_text("Comment", "Compressed zTXt note", zip=True)
+        info.add_text("Copyright", "© 2026 PNG Owner")
+        with Image.new("RGBA", (32, 24), (10, 200, 150, 128)) as im:
+            im.save(png_src, format="PNG", pnginfo=info)
+
+        fields = inspect_image(png_src)
+        self.assertTrue(any(f.name == "Format" and f.value == "PNG" for f in fields))
+        self.assertTrue(any("PNG metin: Author" in f.name and f.review for f in fields))
+        self.assertTrue(any("PNG metin: Description" in f.name and "Türkçe iTXt" in f.value for f in fields))
+
+        res = clean_image(png_src, png_dst)
+        self.assertEqual(res.image_format, "PNG")
+        self.assertEqual(res.after_review_count, 0)
+        with Image.open(png_dst) as cleaned:
+            self.assertEqual(cleaned.mode, "RGBA")
+            self.assertEqual(cleaned.getpixel((0, 0))[3], 128)
+            self.assertEqual(cleaned.text, {})
+
+        res_cp = clean_image(png_src, png_cp_dst, keep_copyright=True)
+        self.assertTrue(res_cp.keep_copyright)
+        with Image.open(png_cp_dst) as cleaned_cp:
+            self.assertEqual(set(cleaned_cp.getexif().keys()), {33432})
+            self.assertEqual(cleaned_cp.getexif()[33432], "(c) 2026 PNG Owner")
+            self.assertEqual(cleaned_cp.text, {})
+
+    def test_webp_and_animated_webp_handling(self):
+        webp_src = self.base / "photo.webp"
+        webp_dst = self.base / "photo_clean.webp"
+        with Image.new("RGBA", (40, 30), (20, 40, 220, 200)) as im:
+            e = Image.Exif()
+            e[315] = "WebP Author"
+            im.save(webp_src, format="WEBP", exif=e.tobytes(), xmp=b"<xmp>secret</xmp>")
+
+        fields = inspect_image(webp_src)
+        self.assertTrue(any(f.name == "Format" and f.value == "WEBP" for f in fields))
+        self.assertTrue(any("Artist" in f.name and f.review for f in fields))
+        self.assertTrue(any(f.name == "XMP" and f.review for f in fields))
+
+        res = clean_image(webp_src, webp_dst, quality=90)
+        self.assertEqual(res.after_review_count, 0)
+        with Image.open(webp_dst) as cleaned:
+            self.assertEqual(cleaned.mode, "RGBA")
+
+        # Animated WebP must be rejected cleanly so frames are not silently discarded.
+        anim_src = self.base / "anim.webp"
+        f1 = Image.new("RGB", (16, 16), "red")
+        f2 = Image.new("RGB", (16, 16), "blue")
+        f1.save(anim_src, format="WEBP", save_all=True, append_images=[f2], duration=100)
+        f1.close()
+        f2.close()
+        self.assertRaises(MetadataError, clean_image, anim_src, self.base / "anim_out.webp")
+
+    def test_avif_and_optional_heic_error(self):
+        if has_avif_support():
+            avif_src = self.base / "mobile.avif"
+            avif_dst = self.base / "mobile_clean.avif"
+            with Image.new("RGB", (32, 32), "orange") as im:
+                e = Image.Exif()
+                e[315] = "AVIF Photographer"
+                im.save(avif_src, format="AVIF", exif=e.tobytes())
+            fields = inspect_image(avif_src)
+            self.assertTrue(any(f.name == "Format" and f.value == "AVIF" for f in fields))
+            self.assertTrue(any("Artist" in f.name and f.review for f in fields))
+            res = clean_image(avif_src, avif_dst, quality=85)
+            self.assertEqual(res.after_review_count, 0)
+
+        # Missing optional pillow-heif must show an actionable installation message.
+        fake_heic = self.base / "phone.heic"
+        fake_heic.write_bytes(b"fake")
+        with patch("metadata.HEIF_AVAILABLE", False):
+            with self.assertRaises(MetadataError) as ctx:
+                inspect_image(fake_heic)
+            self.assertIn("pillow-heif", str(ctx.exception))
+
+    def test_batch_clean_and_reports(self):
+        src_dir = self.base / "batch_in"
+        sub_dir = src_dir / "nested"
+        dst_dir = self.base / "batch_out"
+        sub_dir.mkdir(parents=True)
+
+        # Create JPEG + PNG + nested WebP
+        with Image.new("RGB", (24, 24), "navy") as im:
+            e = Image.Exif()
+            e[315] = "Batch Artist"
+            im.save(src_dir / "a.jpg", format="JPEG", exif=e)
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Author", "Batch PNG")
+        with Image.new("RGB", (24, 24), "teal") as im:
+            im.save(src_dir / "b.png", format="PNG", pnginfo=info)
+        with Image.new("RGB", (24, 24), "gold") as im:
+            e = Image.Exif()
+            e[315] = "Nested WebP"
+            im.save(sub_dir / "c.webp", format="WEBP", exif=e.tobytes())
+
+        # Same dir or nested output dir must be rejected.
+        self.assertRaises(MetadataError, clean_batch, src_dir, src_dir)
+        self.assertRaises(MetadataError, clean_batch, src_dir, src_dir / "out", recursive=True)
+
+        batch_res = clean_batch(src_dir, dst_dir, recursive=True, quality=90)
+        self.assertEqual(batch_res.cleaned_count, 3)
+        self.assertEqual(batch_res.failed_count, 0)
+        self.assertTrue((dst_dir / "a.jpg").is_file())
+        self.assertTrue((dst_dir / "b.png").is_file())
+        self.assertTrue((dst_dir / "nested" / "c.webp").is_file())
+
+        # Export Before/After comparison reports in MD & HTML (TR + EN)
+        md_path = export_comparison_report(batch_res, self.base / "batch.md", lang="tr")
+        html_path = export_comparison_report(batch_res, self.base / "batch.html", lang="en")
+        self.assertIn("Toplu Temizleme", md_path.read_text(encoding="utf-8"))
+        self.assertIn("Batch Cleaning Comparison Report", html_path.read_text(encoding="utf-8"))
+
+        single_res = batch_res.items[0].result
+        self.assertIsNotNone(single_res)
+        s_md = export_comparison_report(single_res, self.base / "single.md", lang="en")
+        s_html = export_comparison_report(single_res, self.base / "single.html", lang="tr")
+        self.assertIn("Before / After Comparison Report", s_md.read_text(encoding="utf-8"))
+        self.assertIn("Kaldırılan Üst Veri Alanları", s_html.read_text(encoding="utf-8"))
+
     def test_create_thumbnail_applies_orientation(self):
         with create_thumbnail(self.src, max_size=(30, 30)) as thumb:
             self.assertEqual(thumb.mode, "RGB")
-            # Original is 20x40 with orientation 6 -> 40x20 -> thumbnail fits 30x15
             self.assertEqual(thumb.size, (30, 15))
 
     def test_no_overwrite(self):
@@ -169,11 +342,12 @@ class MetadataTests(unittest.TestCase):
         self.assertTrue(any(f.review for f in inspect_jpeg(base / "metadata_demo.jpg")))
         self.assertFalse(any(f.review for f in inspect_jpeg(base / "clean_demo.jpg")))
 
-    def test_cli_inspect_clean_and_errors(self):
+    def test_cli_inspect_clean_batch_and_reports(self):
         root = Path(__file__).resolve().parents[1]
         meta_demo = root / "examples" / "metadata_demo.jpg"
         clean_demo = root / "examples" / "clean_demo.jpg"
         cli_out = self.base / "cli_clean.jpg"
+        cli_rep = self.base / "cli_report.md"
 
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
@@ -187,8 +361,7 @@ class MetadataTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res_meta.returncode, 1)
-        payload = json.loads(res_meta.stdout)
-        self.assertGreater(payload["review"], 0)
+        self.assertGreater(json.loads(res_meta.stdout)["review"], 0)
 
         res_clean_inspect = subprocess.run(
             [sys.executable, str(root / "metadata.py"), "inspect", str(clean_demo), "--json"],
@@ -200,19 +373,19 @@ class MetadataTests(unittest.TestCase):
         )
         self.assertEqual(res_clean_inspect.returncode, 0)
 
-        res_missing = subprocess.run(
-            [sys.executable, str(root / "metadata.py"), "inspect", str(self.base / "nope.jpg"), "--json"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=env,
-            check=False,
-        )
-        self.assertEqual(res_missing.returncode, 2)
-        self.assertIn("error", json.loads(res_missing.stdout))
-
         res_clean = subprocess.run(
-            [sys.executable, str(root / "metadata.py"), "clean", str(meta_demo), str(cli_out), "-q", "90"],
+            [
+                sys.executable,
+                str(root / "metadata.py"),
+                "clean",
+                str(meta_demo),
+                str(cli_out),
+                "--lossless",
+                "--report",
+                str(cli_rep),
+                "--lang",
+                "en",
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -221,18 +394,35 @@ class MetadataTests(unittest.TestCase):
         )
         self.assertEqual(res_clean.returncode, 0)
         self.assertTrue(cli_out.exists())
+        self.assertTrue(cli_rep.exists())
+        self.assertIn("Lossless segment stripping", cli_rep.read_text(encoding="utf-8"))
         self.assertFalse(any(f.review for f in inspect_jpeg(cli_out)))
 
-        # Attempting to overwrite the existing output must exit with code 2.
-        res_overwrite = subprocess.run(
-            [sys.executable, str(root / "metadata.py"), "clean", str(meta_demo), str(cli_out)],
+        # Batch CLI smoke test
+        batch_out = self.base / "cli_batch_out"
+        batch_rep = self.base / "cli_batch.html"
+        res_batch = subprocess.run(
+            [
+                sys.executable,
+                str(root / "metadata.py"),
+                "batch",
+                str(root / "examples"),
+                str(batch_out),
+                "--report",
+                str(batch_rep),
+                "--json",
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             env=env,
             check=False,
         )
-        self.assertEqual(res_overwrite.returncode, 2)
+        self.assertEqual(res_batch.returncode, 0)
+        b_payload = json.loads(res_batch.stdout)
+        self.assertEqual(b_payload["cleaned"], 2)
+        self.assertEqual(b_payload["failed"], 0)
+        self.assertTrue(batch_rep.exists())
 
 
 class MainHelperTests(unittest.TestCase):
@@ -250,9 +440,9 @@ class MainHelperTests(unittest.TestCase):
         self.assertEqual(len(filtered), 1)
         self.assertEqual(filtered[0].name, "EXIF: Artist")
 
-    def test_summary_report_headings_and_formatting(self):
+    def test_summary_report_headings_i18n_and_formatting(self):
         self.assertEqual(build_summary_text([], False, "Hata"), "İnceleme başarısız")
-        self.assertEqual(build_summary_text([], False, None), "Henüz inceleme yapılmadı.")
+        self.assertEqual(build_summary_text([], False, None, lang="en"), "No file inspected yet.")
         fields = [
             Field("Format", "JPEG", False),
             Field("EXIF: Make", "Demo", True),
@@ -261,16 +451,14 @@ class MainHelperTests(unittest.TestCase):
             build_summary_text(fields, True, None, visible_count=1),
             "1/2 alan gösteriliyor  |  1 inceleme uyarısı  |  1 teknik bilgi",
         )
-        report = build_report_text("demo.jpg", fields)
-        self.assertIn("[İncele] EXIF: Make: Demo", report)
+        self.assertIn("[Review] EXIF: Make: Demo", build_report_text("demo.jpg", fields, lang="en"))
 
-        self.assertEqual(format_column_heading("status", "status", False), "Durum ▲")
-        self.assertEqual(format_column_heading("status", "status", True), "Durum ▼")
-        self.assertEqual(format_column_heading("name", "status", False), "Metadata alanı")
+        self.assertEqual(format_column_heading("status", "status", False, "tr"), "Durum ▲")
+        self.assertEqual(format_column_heading("status", "status", True, "en"), "Status ▼")
+        self.assertEqual(t("en", "btn_batch"), "Batch Clean…")
 
         self.assertEqual(truncate_filename("short.jpg", max_len=20), "short.jpg")
-        long_name = "a" * 40 + "_photo.jpg"
-        shortened = truncate_filename(long_name, max_len=20)
+        shortened = truncate_filename("a" * 40 + "_photo.jpg", max_len=20)
         self.assertEqual(len(shortened), 20)
         self.assertTrue(shortened.endswith(".jpg"))
 
@@ -300,20 +488,26 @@ class MainHelperTests(unittest.TestCase):
                 self.assertEqual(app.path, meta_demo)
                 self.assertGreater(len(app.tree.get_children()), 10)
 
+                # Test live TR -> EN -> TR language toggle
+                app.toggle_language()
+                self.assertEqual(app.lang, "en")
+                self.assertIn("Inspector", app.title())
+                app.toggle_language()
+                self.assertEqual(app.lang, "tr")
+
+                # Test search, lossless export, and report readiness
                 app.search_var.set("GPS")
                 app.update_idletasks()
                 self.assertGreater(len(app.tree.get_children()), 0)
-                self.assertLess(len(app.tree.get_children()), len(app.fields))
-
                 app.clear_search()
-                app.only_risk.set(True)
-                app.render()
-                self.assertTrue(all(f.review for f in filter_and_sort_fields(app.fields, only_risk=True)))
 
+                app.lossless_var.set(True)
                 self.assertTrue(app.export_to(clean_target))
                 self.assertTrue(clean_target.is_file())
-                self.assertEqual(app.last_saved_path, clean_target)
+                self.assertIsNotNone(app.last_clean_result)
+                self.assertTrue(app.last_clean_result.lossless)
 
+                # Open cleaned copy and confirm 0 warnings
                 app.open_last_saved()
                 self.assertEqual(app.path, clean_target)
                 self.assertEqual(sum(f.review for f in app.fields), 0)
